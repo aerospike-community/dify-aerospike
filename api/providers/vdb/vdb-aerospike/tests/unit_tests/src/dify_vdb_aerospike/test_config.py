@@ -1,5 +1,5 @@
 import pytest
-from dify_vdb_aerospike.config import load_config, load_dify_config
+from dify_vdb_aerospike.config import AerospikeConfig, TlsConfig, load_config, load_dify_config
 
 
 def test_defaults():
@@ -59,6 +59,28 @@ def test_credentials_are_redacted():
     cfg = load_config({"AEROSPIKE_USER": "user", "AEROSPIKE_PASSWORD": "secret-marker"})
     assert "secret-marker" not in repr(cfg)
     assert cfg.password == "secret-marker"
+
+
+@pytest.mark.parametrize("kwargs", [{"user": "only-user"}, {"password": "secret-marker"}])
+def test_direct_construction_rejects_unpaired_credentials(kwargs):
+    with pytest.raises(ValueError, match="user and password") as exc:
+        AerospikeConfig(**kwargs)
+    assert "secret-marker" not in str(exc.value)
+
+
+@pytest.mark.parametrize("kwargs", [{"client_cert_file": "/cert"}, {"client_key_file": "/key"}])
+def test_direct_construction_rejects_unpaired_client_cert(kwargs):
+    with pytest.raises(ValueError, match="client_cert_file and client_key_file"):
+        TlsConfig(**kwargs)
+
+
+def test_empty_strings_normalize_to_unset():
+    cfg = AerospikeConfig(user="", password=None)
+    assert cfg.user is None
+    assert cfg.password is None
+    tls = TlsConfig(client_cert_file="", client_key_file=None)
+    assert tls.client_cert_file is None
+    assert tls.client_key_file is None
 
 
 def test_dify_settings_bridge():

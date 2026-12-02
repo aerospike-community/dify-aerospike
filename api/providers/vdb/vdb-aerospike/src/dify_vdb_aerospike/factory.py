@@ -44,4 +44,4 @@ class AerospikeVectorFactory(AbstractVectorFactory):
 
         if not index_struct:
             dataset.index_struct = json.dumps(self.gen_index_struct_dict(VECTOR_TYPE, collection_name))
-        return AerospikeVector(collection_name)
+        return AerospikeVector(collection_name, dataset_id=dataset.id)

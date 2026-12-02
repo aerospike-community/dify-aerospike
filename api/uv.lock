@@ -1732,6 +1732,7 @@ vdb-alibabacloud-mysql = [
     { name = "dify-vdb-alibabacloud-mysql" },
 ]
 vdb-all = [
+    { name = "dify-vdb-aerospike" },
     { name = "dify-vdb-alibabacloud-mysql" },
     { name = "dify-vdb-analyticdb" },
     { name = "dify-vdb-baidu" },
@@ -2031,6 +2032,7 @@ trace-weave = [{ name = "dify-trace-weave", editable = "providers/trace/trace-we
 vdb-aerospike = [{ name = "dify-vdb-aerospike", editable = "providers/vdb/vdb-aerospike" }]
 vdb-alibabacloud-mysql = [{ name = "dify-vdb-alibabacloud-mysql", editable = "providers/vdb/vdb-alibabacloud-mysql" }]
 vdb-all = [
+    { name = "dify-vdb-aerospike", editable = "providers/vdb/vdb-aerospike" },
     { name = "dify-vdb-alibabacloud-mysql", editable = "providers/vdb/vdb-alibabacloud-mysql" },
     { name = "dify-vdb-analyticdb", editable = "providers/vdb/vdb-analyticdb" },
     { name = "dify-vdb-baidu", editable = "providers/vdb/vdb-baidu" },

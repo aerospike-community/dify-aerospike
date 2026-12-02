@@ -261,6 +261,7 @@ evaluation = [
 # Use: uv sync --group vdb-all | uv sync --group vdb-qdrant
 ############################################################
 vdb-all = [
+    "dify-vdb-aerospike",
     "dify-vdb-alibabacloud-mysql",
     "dify-vdb-analyticdb",
     "dify-vdb-baidu",

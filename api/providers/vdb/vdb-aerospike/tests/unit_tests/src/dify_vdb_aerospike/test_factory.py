@@ -23,6 +23,7 @@ def test_factory_binds_existing_collection_without_sql_or_network():
     with Session() as session:
         adapter = AerospikeVectorFactory().init_vector(dataset, [], None, session=session)
         assert adapter.collection_name == "existing"
+        assert adapter.dataset_id == "dataset-id"
         assert not session.in_transaction()
         assert session.is_active
 
@@ -37,3 +38,12 @@ def test_factory_creates_index_struct_and_independent_scopes():
             "type": "aerospike",
             "vector_store": {"class_prefix": adapter.collection_name},
         }
+
+
+def test_factory_shared_collection_keeps_dataset_isolation():
+    factory = AerospikeVectorFactory()
+    struct = json.dumps({"type": "aerospike", "vector_store": {"class_prefix": "shared"}})
+    datasets = [Dataset(id=value, index_struct=struct) for value in ("dataset-a", "dataset-b")]
+    adapters = [factory.init_vector(dataset, [], None) for dataset in datasets]
+    assert adapters[0].collection_name == adapters[1].collection_name == "shared"
+    assert [adapter.dataset_id for adapter in adapters] == ["dataset-a", "dataset-b"]

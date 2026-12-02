@@ -40,11 +40,11 @@ def _connect(config: AerospikeConfig):
             builder.ca_file(config.tls.ca_file)
         if config.tls.tls_name:
             builder.tls_name(config.tls.tls_name)
-        if config.tls.client_cert_file:
+        if config.tls.client_cert_file and config.tls.client_key_file:
             builder.client_cert_file(config.tls.client_cert_file)
             builder.client_key_file(config.tls.client_key_file)
         builder.done()
-    if config.user is not None:
+    if config.user is not None and config.password is not None:
         definition.with_native_credentials(config.user, config.password)
     cluster = definition.connect()
     # send_key so record keys (and thus chunk doc_ids) are recoverable from query results.
@@ -90,6 +90,26 @@ def mark_indexes_ready(config: AerospikeConfig, session) -> None:
         entry = _shared.get((config, os.getpid()))
         if entry is not None and entry.session is session:
             entry.indexes_ready = True
+
+
+def reset_indexes_ready(config: AerospikeConfig) -> None:
+    """Clear the index-ready flag on the live connection for ``config``.
+
+    Use when server-side state no longer matches the cached readiness — a
+    query failing with ``INDEX_NOT_FOUND`` proves the server lost the index
+    (wipe, drop, or recreation behind a live connection) even though this
+    process verified it earlier. Clearing forces the next readiness check to
+    re-run the bootstrap instead of trusting the stale flag.
+
+    Precondition: none; safe to call before any connection exists.
+    Postcondition: if a live entry exists for (config, pid), it is no longer
+    marked ready; the connection itself is untouched. No side effects when
+    there is no live entry.
+    """
+    with _lock:
+        entry = _shared.get((config, os.getpid()))
+        if entry is not None:
+            entry.indexes_ready = False
 
 
 def close_all() -> None:

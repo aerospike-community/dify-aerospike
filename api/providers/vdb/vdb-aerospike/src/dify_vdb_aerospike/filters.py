@@ -18,10 +18,10 @@ VECTOR_BIN = "vector"
 PROMOTED_STRING_BINS = (DOCUMENT_BIN,)
 
 
-def dataset_filter(collection_name: str):
+def dataset_filter(dataset_id: str):
     from aerospike_sdk import Filter
 
-    return Filter.equal(DATASET_BIN, collection_name)
+    return Filter.equal(DATASET_BIN, dataset_id)
 
 
 def document_ids_expr(document_ids: list[str]):

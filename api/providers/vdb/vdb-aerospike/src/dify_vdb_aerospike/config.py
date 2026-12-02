@@ -1,8 +1,10 @@
 """Validated provider settings shared by Dify and explicit test configurations.
 
-Invariants: a loaded ``AerospikeConfig`` always has a valid port range, a
-non-empty namespace/set, and paired credentials. Secrets never appear in
-``repr``/``str`` or in error messages.
+Invariants: every ``AerospikeConfig`` and ``TlsConfig`` — however constructed —
+has paired credentials (user/password, client cert/key), with empty strings
+normalized to ``None``. A loaded config additionally has a valid port range and
+a non-empty namespace/set. Secrets never appear in ``repr``/``str`` or in error
+messages.
 """
 
 from __future__ import annotations
@@ -26,6 +28,14 @@ class TlsConfig:
     client_cert_file: str | None = None
     client_key_file: str | None = None
 
+    def __post_init__(self) -> None:
+        if not self.client_cert_file:
+            object.__setattr__(self, "client_cert_file", None)
+        if not self.client_key_file:
+            object.__setattr__(self, "client_key_file", None)
+        if (self.client_cert_file is None) != (self.client_key_file is None):
+            raise ValueError("client_cert_file and client_key_file must be set together")
+
 
 @dataclass(frozen=True)
 class AerospikeConfig:
@@ -42,6 +52,14 @@ class AerospikeConfig:
     tls: TlsConfig | None = None
     max_candidates: int | None = None
     rps: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.user:
+            object.__setattr__(self, "user", None)
+        if not self.password:
+            object.__setattr__(self, "password", None)
+        if (self.user is None) != (self.password is None):
+            raise ValueError("user and password must be set together")
 
     @property
     def seed_hosts(self) -> tuple[tuple[str, int, str | None], ...]:

@@ -902,6 +902,19 @@ services:
     volumes:
       # Mount the Weaviate data directory to the con tainer.
       - ./volumes/weaviate:/var/lib/weaviate
+
+  # The Aerospike vector store (vector preview server).
+  aerospike:
+    image: ${AEROSPIKE_IMAGE:-aerospike-server:dev}
+    profiles:
+      - aerospike
+    restart: always
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000"]
+      interval: 2s
+      timeout: 3s
+      retries: 90
+
   # OceanBase vector database
   oceanbase:
     env_file:
