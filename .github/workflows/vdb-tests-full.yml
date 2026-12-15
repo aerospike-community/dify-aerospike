@@ -60,9 +60,17 @@ jobs:
       #        run: uv run --project api python api/providers/vdb/vdb-tidb-vector/tests/e2e_tests/check_tiflash_ready.py
 
       - name: Test Vector Stores
+        env:
+          AEROSPIKE_IMAGE: ${{ vars.AEROSPIKE_IMAGE }}
         run: |
+          services="weaviate,qdrant,couchbase-server,etcd,minio,milvus-standalone,pgvecto-rs,pgvector,chroma,elasticsearch,oceanbase"
+          if [ -n "$AEROSPIKE_IMAGE" ]; then
+            services="$services,aerospike"
+            export AEROSPIKE_TEST_DISPOSABLE=1
+            export AEROSPIKE_TEST_HOST=127.0.0.1
+          fi
           uv run --project api pytest \
             --start-vdb \
-            --vdb-services "weaviate,qdrant,couchbase-server,etcd,minio,milvus-standalone,pgvecto-rs,pgvector,chroma,elasticsearch,oceanbase" \
+            --vdb-services "$services" \
             --timeout "${PYTEST_TIMEOUT:-180}" \
             api/providers/vdb/*/tests/e2e_tests
