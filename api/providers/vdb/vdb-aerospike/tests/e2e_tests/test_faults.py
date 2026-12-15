@@ -7,7 +7,7 @@ import time
 import uuid
 
 import pytest
-from aerospike_async.exceptions import ConnectionError
+from aerospike_sdk.exceptions import ConnectionError
 from dify_vdb_aerospike import AerospikeVector, load_config
 
 EMB = [0.1, 0.2, 0.3, 0.4]

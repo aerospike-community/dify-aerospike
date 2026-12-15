@@ -1,7 +1,9 @@
 import copy
 import threading
 from types import SimpleNamespace
+from typing import Any
 
+import aerospike_sdk
 import dify_vdb_aerospike.aerospike_vector as vector_module
 import pytest
 from dify_vdb_aerospike.aerospike_vector import (
@@ -9,6 +11,7 @@ from dify_vdb_aerospike.aerospike_vector import (
     FLOAT32_MAX,
     INDEX_FIELDS,
     PUSHDOWN_TOP_K_CAP,
+    WRITE_CHUNK,
     AerospikeVector,
     _validate_threshold,
     _validate_top_k,
@@ -34,6 +37,93 @@ def test_dataset_id_scopes_keys_and_bins(adapter):
 
 def test_only_dataset_id_secondary_index():
     assert INDEX_FIELDS == ("dataset_id",)
+
+
+class _FakeIndexBuilder:
+    def __init__(self, session, dataset):
+        self._session = session
+        self._dataset = dataset
+        self._bin = None
+        self._name = None
+
+    def on_bin(self, bin_name):
+        self._bin = bin_name
+        return self
+
+    def named(self, name):
+        self._name = name
+        return self
+
+    def string(self):
+        return self
+
+    def create(self):
+        return self
+
+    def wait_till_complete_blocking(self):
+        self._session.all_indexes.append(
+            {
+                "namespace": self._dataset.namespace,
+                "set": self._dataset.set_name,
+                "bin": self._bin,
+                "name": self._name,
+                "type": "string",
+                "state": "RW",
+            }
+        )
+
+
+class _FakeInfoCommands:
+    def __init__(self, session):
+        self._session = session
+
+    def secondary_indexes(self, namespace):
+        return [dict(idx) for idx in self._session.all_indexes if idx["namespace"] == namespace]
+
+
+class _FakeIndexSession:
+    """Session stand-in reproducing the SDK's lossy cluster-wide list_indexes.
+
+    ``all_indexes`` is the server truth. ``list_indexes`` emulates the pinned
+    SDK dropping every same-named index after the first, while the public
+    namespace-filtered info API retains the caller's namespace.
+    """
+
+    def __init__(self, foreign_index):
+        self.all_indexes = [dict(foreign_index)]
+        self._foreign_index = dict(foreign_index)
+
+    def list_indexes(self):
+        return [dict(self._foreign_index)]
+
+    def info(self):
+        return _FakeInfoCommands(self)
+
+    def index(self, dataset):
+        return _FakeIndexBuilder(self, dataset)
+
+
+def test_create_sees_same_named_index_in_own_namespace(monkeypatch):
+    """The lossy cluster-wide list must not hide a same-named index in our namespace."""
+    config = load_config({"AEROSPIKE_NAMESPACE": "main", "AEROSPIKE_SET": "vectors"})
+    adapter = AerospikeVector("test-offline", dataset_id="dataset-offline", config=config)
+    index_name = "vectors_dataset_id_idx"
+    session = _FakeIndexSession(
+        {
+            "namespace": "other",
+            "set": "vectors",
+            "bin": "dataset_id",
+            "name": index_name,
+            "type": "string",
+            "state": "RW",
+        }
+    )
+    monkeypatch.setattr(vector_module, "get_session", lambda _config: session)
+    monkeypatch.setattr(vector_module, "INDEX_READY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(vector_module, "INDEX_READY_POLL_SECONDS", 0.001)
+
+    adapter._ensure_indexes()
+    assert any(idx["namespace"] == "main" and idx["name"] == index_name for idx in session.all_indexes)
 
 
 def test_dimension_metadata_bin_fits_aerospike_limit():
@@ -168,24 +258,63 @@ class _FakePrimaryKeyQuery:
         return _FakeStream(rows)
 
 
-class _FakeBatchWriteClient:
-    def __init__(self, session):
-        self._session = session
-        self.calls = []
-        self.failures_remaining = 0
+class _FakeWriteChain:
+    """Staged fluent write-chain fake storing replace segments in memory."""
 
-    def batch_write_blocking(self, keys, bins_list, *, batch_policy, write_policy):
+    def __init__(self, session, key):
+        self.session = session
+        self.segments = []
+        self.execute_count = 0
+        self._start_segment("replace", key)
+
+    def _start_segment(self, op, key):
+        self.segments.append({"op": op, "key": key, "bins": {}})
+        return self
+
+    def replace(self, key, *more_keys):
+        if more_keys:
+            raise AssertionError("provider tests chain one key per segment")
+        return self._start_segment("replace", key)
+
+    def put(self, bins):
+        self.segments[-1]["bins"].update(dict(bins))
+        return self
+
+    def execute(self):
         from aerospike_sdk import ResultCode
 
-        self.calls.append((keys, bins_list))
-        if self.failures_remaining:
-            self.failures_remaining -= 1
-            return [
-                SimpleNamespace(result_code=ResultCode.KEY_BUSY, server_message="injected failure", in_doubt=False)
-                for _ in keys
-            ]
-        self._session.replace_records(keys, bins_list)
-        return [SimpleNamespace(result_code=ResultCode.OK, server_message=None, in_doubt=False) for _ in keys]
+        self.execute_count += 1
+        inject_failure = self.session.failures_remaining > 0
+        if inject_failure:
+            self.session.failures_remaining -= 1
+        rows = []
+        for index, segment in enumerate(self.segments):
+            key = segment["key"]
+            fail = inject_failure and index == 0
+            if fail:
+                rows.append(
+                    SimpleNamespace(
+                        is_ok=False,
+                        result_code=ResultCode.KEY_BUSY,
+                        key=key,
+                        exception=None,
+                        server_message="injected failure",
+                        in_doubt=False,
+                    )
+                )
+            else:
+                self.session.replace_record(key, segment["bins"])
+                rows.append(
+                    SimpleNamespace(
+                        is_ok=True,
+                        result_code=ResultCode.OK,
+                        key=key,
+                        exception=None,
+                        server_message=None,
+                        in_doubt=False,
+                    )
+                )
+        return rows
 
 
 class _FakePrimaryKeySession:
@@ -196,11 +325,8 @@ class _FakePrimaryKeySession:
     """
 
     def __init__(self):
-        from aerospike_sdk import Behavior
-
-        self._behavior = Behavior.DEFAULT.derive_with_changes("unit-test", send_key=True)
-        self.batch_client = _FakeBatchWriteClient(self)
-        self.client = SimpleNamespace(underlying_client=self.batch_client)
+        self.write_chains = []
+        self.failures_remaining = 0
         self.query_calls = 0
         self._records = {}
         self._lock = threading.Lock()
@@ -216,10 +342,9 @@ class _FakePrimaryKeySession:
                 for key, bins in self._records.items()
             ]
 
-    def replace_records(self, keys, bins_list):
+    def replace_record(self, key, bins):
         with self._lock:
-            for key, bins in zip(keys, bins_list, strict=True):
-                self._records[self._key_id(key)] = dict(bins)
+            self._records[self._key_id(key)] = dict(bins)
 
     def insert_record(self, key, bins):
         from aerospike_sdk import ResultCode
@@ -249,12 +374,21 @@ class _FakePrimaryKeySession:
     def insert(self, key):
         return _FakeInsertSegment(self, key)
 
+    def replace(self, key):
+        chain = _FakeWriteChain(self, key)
+        self.write_chains.append(chain)
+        return chain
+
     def delete(self, *keys):
         return _FakeDeleteSegment(self, keys)
 
     def query(self, _dataset):
         self.query_calls += 1
         return _FakePrimaryKeyQuery(self, _dataset)
+
+
+def _write_execute_count(session):
+    return sum(chain.execute_count for chain in session.write_chains)
 
 
 @pytest.fixture
@@ -268,7 +402,56 @@ def primary_key_session(monkeypatch):
 def test_add_texts_declares_dimension_without_secondary_index_query(adapter, primary_key_session):
     assert adapter.add_texts([Document(page_content="text", metadata={"doc_id": "a"})], [[1.0, 0.0]]) == ["a"]
     assert primary_key_session.query_calls == 0
-    assert len(primary_key_session.batch_client.calls) == 1
+    assert _write_execute_count(primary_key_session) == 1
+
+
+def test_write_uses_one_public_replace_chain_per_write_chunk(adapter, primary_key_session):
+    from aerospike_sdk import Vector
+
+    count = WRITE_CHUNK + 1
+    docs = [_doc(f"doc-{i}") for i in range(count)]
+    items = adapter._prepare(docs, [[1.0, 0.0]] * count)
+
+    assert adapter._write(items) == [f"doc-{i}" for i in range(count)]
+    assert [chain.execute_count for chain in primary_key_session.write_chains] == [1, 1]
+    assert [len(chain.segments) for chain in primary_key_session.write_chains] == [WRITE_CHUNK, 1]
+    for chain in primary_key_session.write_chains:
+        for segment in chain.segments:
+            assert segment["op"] == "replace"
+            assert segment["key"].value.startswith("dataset-offline:doc-")
+            assert isinstance(segment["bins"]["vector"], Vector)
+
+
+def test_row_level_write_failure_surfaces_partial_batch_result(adapter, primary_key_session):
+    items = adapter._prepare([_doc("failed"), _doc("written")], [[1.0], [1.0]])
+    primary_key_session.failures_remaining = 1
+
+    with pytest.raises(Exception, match=r"batch write failed for 1/2 keys"):
+        adapter._write(items)
+
+    records = {key.value: bins for key, bins in primary_key_session.records_snapshot()}
+    assert "dataset-offline:failed" not in records
+    assert "dataset-offline:written" in records
+
+
+def test_write_replace_semantics_remove_stale_bins_and_preserve_dataset_scope(adapter, primary_key_session):
+    first = adapter._prepare(
+        [Document(page_content="text", metadata={"doc_id": "same", "document_id": "old"})], [[1.0]]
+    )[0]
+    adapter._write([first])
+    replacement = adapter._prepare([_doc("same")], [[1.0]])[0]
+    adapter._write([replacement])
+
+    other = AerospikeVector("test-offline", dataset_id="other-dataset", config=load_config({}))
+    other_items = other._prepare(
+        [Document(page_content="text", metadata={"doc_id": "same", "document_id": "other"})], [[1.0]]
+    )
+    other._write(other_items)
+
+    records = {key.value: bins for key, bins in primary_key_session.records_snapshot()}
+    assert "document_id" not in records["dataset-offline:same"]
+    assert records["other-dataset:same"]["document_id"] == "other"
+    assert all(segment["op"] == "replace" for chain in primary_key_session.write_chains for segment in chain.segments)
 
 
 def _doc(doc_id, content="text"):
@@ -278,21 +461,21 @@ def _doc(doc_id, content="text"):
 def test_dimension_declaration_shared_across_adapter_instances(adapter, primary_key_session):
     assert adapter.add_texts([_doc("a")], [[1.0, 0.0]]) == ["a"]
     other = AerospikeVector("test-offline", dataset_id="dataset-offline", config=load_config({}))
-    write_calls = len(primary_key_session.batch_client.calls)
+    write_calls = _write_execute_count(primary_key_session)
     with pytest.raises(ValueError, match="embedding dimension 3 does not match the 2 declared"):
         other.add_texts([_doc("b")], [[1.0, 0.0, 0.0]])
-    assert len(primary_key_session.batch_client.calls) == write_calls
+    assert _write_execute_count(primary_key_session) == write_calls
     assert primary_key_session.query_calls == 0
 
 
 def test_failed_first_vector_write_leaves_dimension_declared(adapter, primary_key_session):
-    primary_key_session.batch_client.failures_remaining = 1
+    primary_key_session.failures_remaining = 1
     with pytest.raises(Exception, match="batch write failed"):
         adapter.add_texts([_doc("a")], [[1.0, 0.0]])
-    write_calls = len(primary_key_session.batch_client.calls)
+    write_calls = _write_execute_count(primary_key_session)
     with pytest.raises(ValueError, match="embedding dimension 3 does not match the 2 declared"):
         adapter.add_texts([_doc("b")], [[1.0, 0.0, 0.0]])
-    assert len(primary_key_session.batch_client.calls) == write_calls
+    assert _write_execute_count(primary_key_session) == write_calls
 
 
 def test_concurrent_first_writes_claim_one_dimension(adapter, primary_key_session):
@@ -309,7 +492,7 @@ def test_concurrent_first_writes_claim_one_dimension(adapter, primary_key_sessio
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda args: write(*args), [(adapter, "two", 2), (other, "three", 3)]))
     assert sorted(result[0] for result in results) == ["ok", "rejected"]
-    assert len(primary_key_session.batch_client.calls) == 1
+    assert _write_execute_count(primary_key_session) == 1
 
 
 def test_dimension_declaration_scopes_to_vector_set(adapter, primary_key_session):
@@ -362,6 +545,7 @@ class _FakeStream:
     def __init__(self, rows):
         self._rows = rows
         self.close_calls = 0
+        self.query: Any = None
 
     def __iter__(self):
         return iter(self._rows)
@@ -370,12 +554,31 @@ class _FakeStream:
         self.close_calls += 1
 
 
+UNSET = object()
+
+
+class _FakeQueryBin:
+    def __init__(self, query, bin_name):
+        self.query = query
+        self.bin_name = bin_name
+
+    def get(self):
+        self.query.projection_ops.append(("get", self.bin_name))
+        return self.query
+
+    def select_from(self, expression, *params, ignore_eval_failure=UNSET):
+        self.query.projection_ops.append(("select_from", self.bin_name, expression, ignore_eval_failure))
+        return self.query
+
+
 class _FakeQuery:
-    """Query stand-in: every chained builder returns self so tests can stub
-    any query shape; ``execute()`` hands out the preset stream."""
+    """Query stand-in recording the staged chained projection/ranking shape."""
 
     def __init__(self, stream):
         self._stream = stream
+        self.projection_ops = []
+        self.order_by_calls = []
+        self.top_k_calls = []
 
     def execute(self):
         return self._stream
@@ -383,16 +586,18 @@ class _FakeQuery:
     def bins(self, *_args):
         return self
 
+    def bin(self, bin_name):
+        return _FakeQueryBin(self, bin_name)
+
     def limit(self, *_args):
         return self
 
-    def order_by(self, *_args):
+    def order_by(self, *args):
+        self.order_by_calls.append(args)
         return self
 
-    def top_k(self, *_args):
-        return self
-
-    def with_op_projection(self, *_args):
+    def top_k(self, count):
+        self.top_k_calls.append(count)
         return self
 
 
@@ -412,6 +617,7 @@ def _stub_query(monkeypatch, adapter, rows):
     stream = _FakeStream(rows)
     query = _FakeQuery(stream)
     monkeypatch.setattr(adapter, "_scoped_query", lambda *_exprs: query)
+    stream.query = query
     return stream
 
 
@@ -421,6 +627,48 @@ def test_pushdown_search_closes_stream(monkeypatch, adapter):
     scored = adapter._scored_candidates([1.0], [], 2)
     assert [score for score, _ in scored] == [0.9, 0.1]
     assert stream.close_calls == 1
+
+
+def test_search_projects_distance_with_chained_bin_reads(monkeypatch, adapter):
+    def vector_distance(metric, query_vector, vector_bin):
+        return ("vector_distance", metric, query_vector, vector_bin)
+
+    monkeypatch.setattr(aerospike_sdk.Exp, "vector_distance", staticmethod(vector_distance))
+    stream = _stub_query(monkeypatch, adapter, [_ok_row({"score": 0.9, "page_content": "a", "metadata": {}})])
+    adapter._scored_candidates([1.0], [], 2)
+
+    ops = stream.query.projection_ops
+    assert ops[0][0:2] == ("select_from", "score")
+    expression = ops[0][2]
+    assert expression[0] == "vector_distance"
+    assert expression[1] is aerospike_sdk.VectorDistanceMetric.COSINE_SIMILARITY
+    assert ops[0][3] is UNSET
+    assert ops[1:] == [("get", "page_content"), ("get", "metadata")]
+
+
+def test_pushdown_order_uses_bin_data_type_and_descending_score(monkeypatch, adapter):
+    stream = _stub_query(monkeypatch, adapter, [_ok_row({"score": 0.9})])
+    adapter._scored_candidates([1.0], [], 2)
+    assert stream.query.order_by_calls == [("score", aerospike_sdk.BinDataType.DOUBLE, aerospike_sdk.Order.DESC)]
+    assert stream.query.top_k_calls == [2]
+
+
+@pytest.mark.parametrize("top_k", [999, 1000])
+def test_top_k_at_or_below_pushdown_cap_uses_server_ranking(monkeypatch, adapter, top_k):
+    rows = [_ok_row({"score": 0.2, "page_content": "low"}), _ok_row({"score": 0.9, "page_content": "high"})]
+    stream = _stub_query(monkeypatch, adapter, rows)
+    scored = adapter._scored_candidates([1.0], [], top_k)
+    assert stream.query.top_k_calls == [top_k]
+    assert [score for score, _ in scored] == [0.2, 0.9]
+
+
+@pytest.mark.parametrize("top_k", [1001, 1002])
+def test_top_k_above_pushdown_cap_streams_bounded_heap(monkeypatch, adapter, top_k):
+    rows = [_ok_row({"score": 0.2, "page_content": "low"}), _ok_row({"score": 0.9, "page_content": "high"})]
+    stream = _stub_query(monkeypatch, adapter, rows)
+    scored = adapter._scored_candidates([1.0], [], top_k)
+    assert stream.query.top_k_calls == []
+    assert [score for score, _ in scored] == [0.9, 0.2]
 
 
 def test_stream_top_k_cap_failure_closes_stream(monkeypatch):
@@ -476,6 +724,9 @@ class _ScriptedQuery:
         self._attempts = list(attempts)
         self.streams = []
         self.execute_calls = 0
+        self.projection_ops = []
+        self.order_by_calls = []
+        self.top_k_calls = []
 
     def execute(self):
         self.execute_calls += 1
@@ -492,13 +743,15 @@ class _ScriptedQuery:
     def limit(self, *_args):
         return self
 
-    def order_by(self, *_args):
+    def bin(self, bin_name):
+        return _FakeQueryBin(self, bin_name)
+
+    def order_by(self, *args):
+        self.order_by_calls.append(args)
         return self
 
-    def top_k(self, *_args):
-        return self
-
-    def with_op_projection(self, *_args):
+    def top_k(self, count):
+        self.top_k_calls.append(count)
         return self
 
 

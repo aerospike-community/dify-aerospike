@@ -29,26 +29,41 @@ class _Entry:
 _shared: dict[tuple[AerospikeConfig, int], _Entry] = {}
 
 
+def _missing_vector_capabilities(cluster) -> list[str]:
+    """Return the vector-provider capabilities absent from ``cluster``."""
+    missing = []
+    if not cluster.supports_vector():
+        missing.append("vector bins")
+    if not cluster.supports_query_top_k():
+        missing.append("Top-K ranking")
+    return missing
+
+
 def _connect(config: AerospikeConfig):
     from aerospike_sdk import Behavior, Host
+    from aerospike_sdk.policy import Settings
     from aerospike_sdk.sync import ClusterDefinition
 
     definition = ClusterDefinition(hosts=list(starmap(Host, config.seed_hosts)))
     if config.tls is not None:
-        builder = definition.with_tls_config_of()
-        if config.tls.ca_file:
-            builder.ca_file(config.tls.ca_file)
-        if config.tls.tls_name:
-            builder.tls_name(config.tls.tls_name)
-        if config.tls.client_cert_file and config.tls.client_key_file:
-            builder.client_cert_file(config.tls.client_cert_file)
-            builder.client_key_file(config.tls.client_key_file)
-        builder.done()
+        definition.with_tls_config(
+            tls_name=config.tls.tls_name,
+            ca_file=config.tls.ca_file,
+            client_cert_file=config.tls.client_cert_file,
+            client_key_file=config.tls.client_key_file,
+        )
     if config.user is not None and config.password is not None:
         definition.with_native_credentials(config.user, config.password)
     cluster = definition.connect()
+    missing = _missing_vector_capabilities(cluster)
+    if missing:
+        cluster.close()
+        raise RuntimeError(
+            "Aerospike vector provider requires vector bins and Top-K ranking support "
+            "(Aerospike Server 8.2.1+ on every node); missing: " + ", ".join(missing)
+        )
     # send_key so record keys (and thus chunk doc_ids) are recoverable from query results.
-    behavior = Behavior.DEFAULT.derive_with_changes("dify-vdb-aerospike", send_key=True)
+    behavior = Behavior.DEFAULT.derive_with_changes("dify-vdb-aerospike", writes=Settings(send_key=True))
     return cluster, cluster.create_session(behavior)
 
 

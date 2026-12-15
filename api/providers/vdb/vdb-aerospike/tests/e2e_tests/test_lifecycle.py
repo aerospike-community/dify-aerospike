@@ -48,7 +48,7 @@ def test_concurrent_setup(adapter_factory):
 
 
 def _drop_index(session, dataset, name):
-    session.index(dataset=dataset).named(name).drop().wait_till_complete_blocking()
+    session.index(dataset).named(name).drop().wait_till_complete_blocking()
 
 
 def test_index_conflict(adapter_factory, aerospike_config, make_document):
@@ -62,7 +62,7 @@ def test_index_conflict(adapter_factory, aerospike_config, make_document):
     index_name = f"{aerospike_config.set_}_{flt.DATASET_BIN}_idx"
     session = adapter.session
     _drop_index(session, adapter._dataset, index_name)
-    session.index(dataset=adapter._dataset).on_bin(flt.DATASET_BIN).named(
+    session.index(adapter._dataset).on_bin(flt.DATASET_BIN).named(
         index_name
     ).numeric().create().wait_till_complete_blocking()
     close_all()  # invalidate the once-guard so the next op re-verifies indexes
@@ -219,7 +219,7 @@ def test_other_namespace_index_ignored(adapter_factory, aerospike_config):
             }
         ),
     )
-    bar.session.index(dataset=bar._dataset).on_bin(flt.DATASET_BIN).named(
+    bar.session.index(bar._dataset).on_bin(flt.DATASET_BIN).named(
         name
     ).string().create().wait_till_complete_blocking()
     try:

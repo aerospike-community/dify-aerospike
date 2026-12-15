@@ -61,14 +61,13 @@ jobs:
 
       - name: Test Vector Stores
         env:
+          # Overrides must provide vector-capable Aerospike Server 8.2.1+.
           AEROSPIKE_IMAGE: ${{ vars.AEROSPIKE_IMAGE }}
         run: |
-          services="weaviate,qdrant,couchbase-server,etcd,minio,milvus-standalone,pgvecto-rs,pgvector,chroma,elasticsearch,oceanbase"
-          if [ -n "$AEROSPIKE_IMAGE" ]; then
-            services="$services,aerospike"
-            export AEROSPIKE_TEST_DISPOSABLE=1
-            export AEROSPIKE_TEST_HOST=127.0.0.1
-          fi
+          export AEROSPIKE_IMAGE="${AEROSPIKE_IMAGE:-aerospike/aerospike-server-enterprise:8.2.1.0}"
+          export AEROSPIKE_TEST_DISPOSABLE=1
+          export AEROSPIKE_TEST_HOST=127.0.0.1
+          services="weaviate,qdrant,couchbase-server,etcd,minio,milvus-standalone,pgvecto-rs,pgvector,chroma,elasticsearch,oceanbase,aerospike"
           uv run --project api pytest \
             --start-vdb \
             --vdb-services "$services" \
