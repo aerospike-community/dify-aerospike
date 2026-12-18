@@ -181,7 +181,7 @@ def test_unevaluable_vector_rows_are_omitted(adapter_factory):
         "page_content": "corrupt",
         "metadata": {"doc_id": "malformed"},
         "vector": "not-a-vector",
-        "dataset_id": adapter.dataset_id,
+        "dataset_id": adapter._scope,
     }
     rows = list(adapter.session.replace(malformed_key).put(malformed_bins).execute())
     assert all(row.is_ok for row in rows)

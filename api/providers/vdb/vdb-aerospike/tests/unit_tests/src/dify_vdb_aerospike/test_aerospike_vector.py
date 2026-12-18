@@ -29,7 +29,7 @@ def adapter():
 
 def test_dataset_id_scopes_keys_and_bins(adapter):
     assert adapter.dataset_id == "dataset-offline"
-    assert adapter._pk("x") == "dataset-offline:x"
+    assert adapter._pk("x") == f"{adapter._scope}:x"
     shared = AerospikeVector("test-offline", dataset_id="other-dataset", config=load_config({}))
     assert shared.collection_name == adapter.collection_name
     assert shared._pk("x") != adapter._pk("x")
@@ -147,7 +147,7 @@ def test_prepare_preserves_pairing_and_inputs(adapter):
         ("a", "A", [1.0, 0.0]),
         ("b", "B", [0.0, 1.0]),
     ]
-    assert all(bins["dataset_id"] == "dataset-offline" for _, bins in items)
+    assert all(bins["dataset_id"] == adapter._scope for _, bins in items)
     assert "document_id" not in items[0][1]
     assert items[1][1]["document_id"] == "parent"
     assert (docs, vectors) == before
@@ -228,13 +228,20 @@ class _FakeDeleteSegment:
 
 
 class _FakePrimaryKeyQuery:
-    """Primary-key-backed query stand-in used to prove writes never need it."""
+    """Primary-key-backed query stand-in used to prove writes never need it.
+
+    With the ``dataset_filter`` patch in the ``primary_key_session`` fixture,
+    the scope token arrives as a plain string and the scan honours it by key
+    prefix — the same isolation the real secondary-index filter provides.
+    """
 
     def __init__(self, session, dataset):
         self._session = session
         self._dataset = dataset
+        self._scope_filter = None
 
-    def filter(self, *_args):
+    def filter(self, scope):
+        self._scope_filter = scope
         return self
 
     def where(self, *_args):
@@ -252,7 +259,9 @@ class _FakePrimaryKeyQuery:
     def execute(self):
         rows = []
         for key, bins in self._session.records_snapshot():
-            if key.namespace == self._dataset.namespace and key.set_name == self._dataset.set_name:
+            matches_dataset = key.namespace == self._dataset.namespace and key.set_name == self._dataset.set_name
+            matches_scope = self._scope_filter is None or key.value.startswith(f"{self._scope_filter}:")
+            if matches_dataset and matches_scope:
                 record = SimpleNamespace(bins=dict(bins), key=SimpleNamespace(value=key.value))
                 rows.append(SimpleNamespace(is_ok=True, record=record))
         return _FakeStream(rows)
@@ -396,6 +405,7 @@ def primary_key_session(monkeypatch):
     session = _FakePrimaryKeySession()
     monkeypatch.setattr(vector_module, "get_session", lambda _config: session)
     monkeypatch.setattr(vector_module, "indexes_ready", lambda _config: True)
+    monkeypatch.setattr(vector_module.flt, "dataset_filter", lambda scope: scope)
     return session
 
 
@@ -418,7 +428,7 @@ def test_write_uses_one_public_replace_chain_per_write_chunk(adapter, primary_ke
     for chain in primary_key_session.write_chains:
         for segment in chain.segments:
             assert segment["op"] == "replace"
-            assert segment["key"].value.startswith("dataset-offline:doc-")
+            assert segment["key"].value.startswith(adapter._pk("doc-"))
             assert isinstance(segment["bins"]["vector"], Vector)
 
 
@@ -430,8 +440,8 @@ def test_row_level_write_failure_surfaces_partial_batch_result(adapter, primary_
         adapter._write(items)
 
     records = {key.value: bins for key, bins in primary_key_session.records_snapshot()}
-    assert "dataset-offline:failed" not in records
-    assert "dataset-offline:written" in records
+    assert adapter._pk("failed") not in records
+    assert adapter._pk("written") in records
 
 
 def test_write_replace_semantics_remove_stale_bins_and_preserve_dataset_scope(adapter, primary_key_session):
@@ -449,8 +459,8 @@ def test_write_replace_semantics_remove_stale_bins_and_preserve_dataset_scope(ad
     other._write(other_items)
 
     records = {key.value: bins for key, bins in primary_key_session.records_snapshot()}
-    assert "document_id" not in records["dataset-offline:same"]
-    assert records["other-dataset:same"]["document_id"] == "other"
+    assert "document_id" not in records[adapter._pk("same")]
+    assert records[other._pk("same")]["document_id"] == "other"
     assert all(segment["op"] == "replace" for chain in primary_key_session.write_chains for segment in chain.segments)
 
 
@@ -799,12 +809,12 @@ def test_missing_index_search_recovers(monkeypatch, adapter, ensure_spy):
 def test_missing_index_delete_recovers(monkeypatch, adapter, ensure_spy):
     """delete() retries the whole scan after index recovery; retrying is safe
     because deletes are idempotent."""
-    query = _stub_scripted_query(monkeypatch, adapter, [[_missing_index_row()], [_ok_row(key="dataset-offline:a")]])
+    query = _stub_scripted_query(monkeypatch, adapter, [[_missing_index_row()], [_ok_row(key=adapter._pk("a"))]])
     deleted = []
     monkeypatch.setattr(adapter, "_delete_keys", lambda pks: deleted.extend(pks))
     monkeypatch.setattr(adapter, "_delete_dimension_marker", lambda: None)
     adapter.delete()
-    assert deleted == ["dataset-offline:a"]
+    assert deleted == [adapter._pk("a")]
     assert query.execute_calls == 2
     assert len(ensure_spy) == 1
 
@@ -826,3 +836,74 @@ def test_non_index_error_is_not_retried(monkeypatch, adapter, ensure_spy):
         adapter._pks_where()
     assert query.execute_calls == 1
     assert ensure_spy == []
+
+
+def test_collection_switch_with_same_dataset_id_redeclares_dimension(primary_key_session):
+    """Concern 3 regression: an app deleting its last annotation and switching
+    embedding models reuses the dataset id under a new collection name; the new
+    collection must claim its own dimension instead of inheriting the old one."""
+    config = load_config({})
+    first = AerospikeVector("collection-a", dataset_id="shared-dataset", config=config)
+    annotation = Document(page_content="ann", metadata={"doc_id": "ann1", "annotation_id": "ann1"})
+    assert first.add_texts([annotation], [[1.0, 0.0, 0.0]]) == ["ann1"]
+    first.delete_by_metadata_field("annotation_id", "ann1")
+    assert not first.text_exists("ann1")
+
+    second = AerospikeVector("collection-b", dataset_id="shared-dataset", config=config)
+    assert second.add_texts([_doc("b")], [[1.0] * 5]) == ["b"]
+    assert second.text_exists("b")
+
+    # the first collection's own dimension declaration is untouched
+    with pytest.raises(ValueError, match="embedding dimension 5 does not match the 3 declared"):
+        first.add_texts([_doc("c")], [[1.0] * 5])
+
+
+def test_scope_isolates_collections_sharing_dataset_id(primary_key_session):
+    config = load_config({})
+    one = AerospikeVector("collection-one", dataset_id="shared", config=config)
+    two = AerospikeVector("collection-two", dataset_id="shared", config=config)
+
+    assert one._scope != two._scope
+    assert one._pk("x") != two._pk("x")
+    assert one._dimension_key().value != two._dimension_key().value
+
+    assert one.add_texts([_doc("a")], [[1.0]]) == ["a"]
+    assert two.add_texts([_doc("a")], [[1.0]]) == ["a"]
+    assert one.text_exists("a")
+    assert two.text_exists("a")
+
+    one.delete()
+    assert not one.text_exists("a")
+    assert two.text_exists("a")
+
+
+def test_scope_length_prefixing_defeats_colon_injection():
+    collided = AerospikeVector("a:b", dataset_id="c", config=load_config({}))
+    other = AerospikeVector("a", dataset_id="b:c", config=load_config({}))
+    assert collided._scope != other._scope
+    assert collided._pk("x") != other._pk("x")
+    assert collided._dimension_key().value != other._dimension_key().value
+
+
+def test_strip_roundtrips_pk_with_colons_everywhere():
+    adapter = AerospikeVector("col:with:colons", dataset_id="ds:also:colons", config=load_config({}))
+    assert adapter._strip(adapter._pk("doc:id:too")) == "doc:id:too"
+
+
+def test_validate_vector_accepts_maximum_dimension():
+    assert _validate_vector([1.0] * 65_536) == 65_536
+
+
+def test_validate_vector_rejects_oversized_dimension():
+    with pytest.raises(ValueError, match="exceeds the maximum of 65536"):
+        _validate_vector([1.0] * 65_537)
+
+
+def test_oversized_vector_neither_claims_nor_writes(adapter, primary_key_session):
+    """Concern 4 regression: an oversized embedding must fail in ``_prepare``
+    before ``_check_dimension`` can persist the dataset's dimension marker,
+    so the dataset is not poisoned for later valid writes."""
+    with pytest.raises(ValueError, match="exceeds the maximum of 65536"):
+        adapter.create([_doc("big")], [[1.0] * 65_537])
+    assert primary_key_session.records_snapshot() == []
+    assert adapter.create([_doc("small")], [[1.0, 2.0, 3.0]]) == ["small"]

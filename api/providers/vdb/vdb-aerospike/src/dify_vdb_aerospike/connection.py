@@ -39,6 +39,24 @@ def _missing_vector_capabilities(cluster) -> list[str]:
     return missing
 
 
+def _connect_cluster(definition):
+    """Connect ``definition`` without stalling a gevent hub's OS thread.
+
+    When gevent monkey-patching is active, native Rust I/O inside
+    ``definition.connect()`` bypasses patched Python sockets and would
+    freeze sibling greenlets on the thread. Running ``connect()`` on
+    gevent's native threadpool yields the hub while connecting.
+    """
+    try:
+        import gevent
+        from gevent import monkey
+    except ImportError:
+        return definition.connect()
+    if monkey.is_module_patched("socket"):
+        return gevent.get_hub().threadpool.apply(definition.connect)
+    return definition.connect()
+
+
 def _connect(config: AerospikeConfig):
     from aerospike_sdk import Behavior, Host
     from aerospike_sdk.policy import Settings
@@ -54,7 +72,7 @@ def _connect(config: AerospikeConfig):
         )
     if config.user is not None and config.password is not None:
         definition.with_native_credentials(config.user, config.password)
-    cluster = definition.connect()
+    cluster = _connect_cluster(definition)
     missing = _missing_vector_capabilities(cluster)
     if missing:
         cluster.close()
@@ -68,13 +86,34 @@ def _connect(config: AerospikeConfig):
 
 
 def get_session(config: AerospikeConfig):
-    """Return the shared session for ``config``, connecting lazily once."""
+    """Return the shared session for ``config``, connecting lazily once.
+
+    ``_connect`` runs outside ``_lock`` so a slow or yielding connect never
+    blocks other registry operations or deadlocks a gevent hub when ``_lock``
+    is an unpatched OS lock. If two callers race on the first connect for the
+    same ``(config, pid)``, the losing cluster is closed immediately and both
+    callers receive the winning entry's session.
+    """
     key = (config, os.getpid())
     with _lock:
-        if key not in _shared:
-            cluster, session = _connect(config)
-            _shared[key] = _Entry(cluster, session)
-        return _shared[key].session
+        entry = _shared.get(key)
+        if entry is not None:
+            return entry.session
+
+    cluster, session = _connect(config)
+
+    loser = None
+    with _lock:
+        entry = _shared.get(key)
+        if entry is None:
+            entry = _Entry(cluster, session)
+            _shared[key] = entry
+        else:
+            loser = cluster
+        result = entry.session
+    if loser is not None:
+        loser.close()
+    return result
 
 
 def indexes_ready(config: AerospikeConfig) -> bool:

@@ -18,10 +18,16 @@ VECTOR_BIN = "vector"
 PROMOTED_STRING_BINS = (DOCUMENT_BIN,)
 
 
-def dataset_filter(dataset_id: str):
+def dataset_filter(scope: str):
+    """Secondary-index filter matching the promoted ``dataset_id`` bin.
+
+    ``scope`` is the adapter's ``_scope`` token — the length-prefixed
+    ``(collection_name, dataset_id)`` pair written into that bin — not the
+    bare dataset id.
+    """
     from aerospike_sdk import Filter
 
-    return Filter.equal(DATASET_BIN, dataset_id)
+    return Filter.equal(DATASET_BIN, scope)
 
 
 def document_ids_expr(document_ids: list[str]):

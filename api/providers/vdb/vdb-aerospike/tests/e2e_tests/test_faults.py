@@ -66,7 +66,7 @@ def test_batch_delete_failures_surface(adapter_factory, aerospike_config):
     dead_ns = _dead_adapter_ns(aerospike_config, "nosuchns")
     with pytest.raises(AerospikeError, match="2/2") as excinfo:
         dead_ns.delete_by_ids(["gone1", "gone2"])
-    assert f"{dead_ns.dataset_id}:gone1" in str(excinfo.value)
+    assert dead_ns._pk("gone1") in str(excinfo.value)
 
 
 def _dead_adapter_ns(aerospike_config, namespace):

@@ -1,19 +1,22 @@
 """``BaseVector`` implementation over a shared Aerospike set.
 
 Data model: every dataset's chunks live in one configured set. The primary key
-is ``<dataset_id>:<doc_id>``; each record carries ``page_content``,
+is ``<scope>:<doc_id>``; each record carries ``page_content``,
 ``metadata`` (map), ``vector``, and the promoted ``dataset_id`` /
-``document_id`` bins. Every operation is scoped to the bound ``dataset_id``,
-which is distinct from ``collection_name``: Dify shares one collection name
-across datasets (via ``DatasetCollectionBinding``), so only ``dataset_id``
-isolates one dataset's records from another's.
+``document_id`` bins. Every operation is scoped to the adapter's ``_scope``
+token, a length-prefixed encoding of the ``(collection_name, dataset_id)``
+pair: Dify shares one collection name across datasets (via
+``DatasetCollectionBinding``), and one dataset id can reappear under a
+different collection name — for example when an app deletes its last
+annotation and switches embedding models — so only the pair isolates one
+binding's records from another's.
 
 Invariants: a write replaces the whole record (no stale bins); all validation
 happens before any write; caller documents and embeddings are never mutated.
-A dataset's embedding dimension is declared once by its first non-empty write
+A scope's embedding dimension is declared once by its first non-empty write
 and remains fixed until ``delete()`` explicitly resets it. Declarations live in
 the shared ``dify_vector_metadata`` set, are keyed by configured vector set and
-dataset id, and are read or claimed only through primary-key operations.
+scope, and are read or claimed only through primary-key operations.
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ DELETE_CHUNK = 500
 INDEX_FIELDS = (flt.DATASET_BIN,)
 SCORE_BIN = "score"
 FLOAT32_MAX = 3.4028234663852886e38
+MAX_VECTOR_DIMENSIONS = 65_536
 INDEX_READY_STATE = "RW"
 INDEX_READY_TIMEOUT_SECONDS = 30.0
 INDEX_READY_POLL_SECONDS = 0.2
@@ -64,6 +68,8 @@ def _is_json(value: Any) -> bool:
 def _validate_vector(vector: Any) -> int:
     if not isinstance(vector, (list, tuple)) or not vector:
         raise ValueError("embedding must be a non-empty list of numbers")
+    if len(vector) > MAX_VECTOR_DIMENSIONS:
+        raise ValueError(f"embedding dimension {len(vector)} exceeds the maximum of {MAX_VECTOR_DIMENSIONS}")
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in vector):
         raise ValueError("embedding must contain only numbers")
     if not all(abs(x) <= FLOAT32_MAX for x in vector):
@@ -94,9 +100,11 @@ class AerospikeVector(BaseVector):
         """Bind a collection, a dataset identity, and validated settings without
         connecting to the server.
 
-        Preconditions: ``dataset_id`` is the owning dataset's unique id; it — not
-        ``collection_name`` — scopes every key, bin, and query, since collections
-        can be shared across datasets.
+        Preconditions: ``dataset_id`` is the owning dataset's unique id and
+        ``collection_name`` the bound collection; the pair — encoded by
+        ``_scope`` — scopes every key, bin, and query, since collections can
+        be shared across datasets and dataset ids can be reused across
+        collections.
         """
         super().__init__(collection_name)
         self._dataset_id = dataset_id
@@ -118,15 +126,24 @@ class AerospikeVector(BaseVector):
 
         return DataSet.of(self._config.namespace, self._config.set_)
 
+    @property
+    def _scope(self) -> str:
+        """Collision-free scope token binding ``collection_name`` and ``dataset_id``.
+
+        Length-prefixing both identifiers prevents ambiguity even when either
+        value contains colons.
+        """
+        return f"{len(self.collection_name)}:{self.collection_name}:{len(self._dataset_id)}:{self._dataset_id}"
+
     def _pk(self, doc_id: str) -> str:
-        return f"{self._dataset_id}:{doc_id}"
+        return f"{self._scope}:{doc_id}"
 
     def _strip(self, pk: str) -> str:
-        return pk[len(self._dataset_id) + 1 :]
+        return pk[len(self._scope) + 1 :]
 
     def _scoped_query(self, *exprs):
         self._ensure_indexes_once()
-        query = self.session.query(self._dataset).filter(flt.dataset_filter(self._dataset_id))
+        query = self.session.query(self._dataset).filter(flt.dataset_filter(self._scope))
         for expr in exprs:
             query = query.where(expr)
         if self._config.rps:
@@ -343,7 +360,7 @@ class AerospikeVector(BaseVector):
                 flt.CONTENT_BIN: doc.page_content,
                 flt.METADATA_BIN: metadata,
                 flt.VECTOR_BIN: list(embedding),
-                flt.DATASET_BIN: self._dataset_id,
+                flt.DATASET_BIN: self._scope,
             }
             if parent is not None:
                 bins[flt.DOCUMENT_BIN] = parent
@@ -399,16 +416,16 @@ class AerospikeVector(BaseVector):
     def _dimension_key(self) -> Key:
         """Primary key for this dataset's dimension declaration.
 
-        The declaration lives outside the vector set so dataset-scoped vector
+        The declaration lives outside the vector set so scope-filtered vector
         queries never return it. The user key embeds the configured vector set
-        length and name before the dataset id, keeping the key unambiguous even
-        when either value contains a colon.
+        length and name before the scope token, keeping the key unambiguous even
+        when any of the values contains a colon.
         """
         from aerospike_sdk import DataSet
 
         vector_set = self._config.set_
         return DataSet.of(self._config.namespace, DIMENSION_METADATA_SET).id(
-            f"dimension:{len(vector_set)}:{vector_set}:{self._dataset_id}"
+            f"dimension:{len(vector_set)}:{vector_set}:{self._scope}"
         )
 
     def _read_declared_dimension(self) -> int | None:
