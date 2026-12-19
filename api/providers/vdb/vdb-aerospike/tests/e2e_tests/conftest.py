@@ -20,7 +20,7 @@ def aerospike_config():
     replaces the standalone suite's fail-on-missing-infrastructure rule.
     """
     if os.environ.get("AEROSPIKE_TEST_DISPOSABLE") != "1":
-        pytest.skip("Set AEROSPIKE_TEST_DISPOSABLE=1 and AEROSPIKE_TEST_* for a disposable preview server")
+        pytest.skip("Set AEROSPIKE_TEST_DISPOSABLE=1 and AEROSPIKE_TEST_* for a disposable Aerospike server")
     return load_config(
         {
             "AEROSPIKE_HOST": os.environ.get("AEROSPIKE_TEST_HOST", "localhost"),

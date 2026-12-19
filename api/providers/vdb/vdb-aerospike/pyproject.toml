@@ -1,10 +1,10 @@
 [project]
 name = "dify-vdb-aerospike"
 version = "0.0.1"
-description = "Dify Aerospike exact-KNN backend using the supplied vector preview."
+description = "Dify Aerospike exact-KNN vector backend."
 requires-python = ">=3.13"
 dependencies = [
-    "aerospike-sdk @ git+https://github.com/aerospike/aerospike-client-python-sdk.git@2a7f45248d66d8904b4daf232207baa08345a0cd",
+    "aerospike-sdk>=1.1.0,<2.0.0",
 ]
 
 [project.entry-points."dify.vector_backends"]

@@ -167,6 +167,29 @@ def test_streamed_scoped_deletes_leave_neighbors_untouched(adapter_factory):
     assert b.text_exists("other-49")
 
 
+def test_unevaluable_vector_rows_are_omitted(adapter_factory):
+    """Externally corrupted rows do not poison vector search.
+
+    Provider writes always validate vector shape, so this uses the public
+    write API directly to model an out-of-band malformed record. Staged
+    projection omits rows whose distance expression cannot be evaluated.
+    """
+    adapter = adapter_factory()
+    adapter.create([document("valid")], [[1.0, 0.0]])
+    malformed_key = adapter._dataset.id(adapter._pk("malformed"))
+    malformed_bins = {
+        "page_content": "corrupt",
+        "metadata": {"doc_id": "malformed"},
+        "vector": "not-a-vector",
+        "dataset_id": adapter._scope,
+    }
+    rows = list(adapter.session.replace(malformed_key).put(malformed_bins).execute())
+    assert all(row.is_ok for row in rows)
+
+    hits = adapter.search_by_vector([1.0, 0.0], top_k=10)
+    assert [hit.metadata["doc_id"] for hit in hits] == ["valid"]
+
+
 def test_pushdown_boundary(adapter_factory):
     adapter = adapter_factory()
     groups = [("hi", 400, [1.0, 0.0]), ("mid", 600, [0.9, 0.43588989435406733]), ("lo", 200, [0.8, 0.6])]
@@ -232,7 +255,7 @@ def test_row_score_on_real_query_row(adapter_factory):
 
     adapter = adapter_factory()
     adapter.create([document("rs1")], [[1.0, 0.0]])
-    query = adapter._scoped_query().with_op_projection(*adapter._projection([1.0, 0.0]))
+    query = adapter._project_search(adapter._scoped_query(), [1.0, 0.0])
     with adapter._scoped_rows(query) as rows:
         row = next(iter(rows))
     before = _copy.deepcopy(dict(row.record.bins))
@@ -258,14 +281,13 @@ def test_row_score_missing_score_bin_on_real_row(adapter_factory):
 
 
 class _NoScoreProjection(AerospikeVector):
-    """Real adapter whose projection omits the score op."""
+    """Real adapter whose projection omits the score bin."""
 
     @override
-    def _projection(self, query_vector):
-        from aerospike_async import Operation
+    def _project_search(self, query, query_vector):
         from dify_vdb_aerospike import filters as flt
 
-        return [Operation.get_bin(b) for b in (flt.CONTENT_BIN, flt.METADATA_BIN)]
+        return query.bin(flt.CONTENT_BIN).get().bin(flt.METADATA_BIN).get()
 
 
 def test_search_surfaces_missing_score_end_to_end(adapter_factory, aerospike_config):

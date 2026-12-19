@@ -897,12 +897,18 @@ services:
       # Mount the Weaviate data directory to the con tainer.
       - ./volumes/weaviate:/var/lib/weaviate
 
-  # The Aerospike vector store (vector preview server).
+  # The Aerospike vector store. AEROSPIKE_IMAGE must provide Server 8.2.1+.
   aerospike:
-    image: ${AEROSPIKE_IMAGE:-aerospike-server:dev}
+    env_file:
+      - path: ./envs/vectorstores/aerospike.env
+        required: false
+      - ./envs/vectorstores/aerospike.defaults
+    image: ${AEROSPIKE_IMAGE:-aerospike/aerospike-server-enterprise:8.2.1.0}
     profiles:
       - aerospike
     restart: always
+    volumes:
+      - ./volumes/aerospike/data:/opt/aerospike/data
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000"]
       interval: 2s

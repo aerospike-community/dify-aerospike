@@ -1,19 +1,22 @@
 """``BaseVector`` implementation over a shared Aerospike set.
 
 Data model: every dataset's chunks live in one configured set. The primary key
-is ``<dataset_id>:<doc_id>``; each record carries ``page_content``,
+is ``<scope>:<doc_id>``; each record carries ``page_content``,
 ``metadata`` (map), ``vector``, and the promoted ``dataset_id`` /
-``document_id`` bins. Every operation is scoped to the bound ``dataset_id``,
-which is distinct from ``collection_name``: Dify shares one collection name
-across datasets (via ``DatasetCollectionBinding``), so only ``dataset_id``
-isolates one dataset's records from another's.
+``document_id`` bins. Every operation is scoped to the adapter's ``_scope``
+token, a length-prefixed encoding of the ``(collection_name, dataset_id)``
+pair: Dify shares one collection name across datasets (via
+``DatasetCollectionBinding``), and one dataset id can reappear under a
+different collection name — for example when an app deletes its last
+annotation and switches embedding models — so only the pair isolates one
+binding's records from another's.
 
 Invariants: a write replaces the whole record (no stale bins); all validation
 happens before any write; caller documents and embeddings are never mutated.
-A dataset's embedding dimension is declared once by its first non-empty write
+A scope's embedding dimension is declared once by its first non-empty write
 and remains fixed until ``delete()`` explicitly resets it. Declarations live in
 the shared ``dify_vector_metadata`` set, are keyed by configured vector set and
-dataset id, and are read or claimed only through primary-key operations.
+scope, and are read or claimed only through primary-key operations.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from dify_vdb_aerospike.config import AerospikeConfig, load_dify_config
 from dify_vdb_aerospike.connection import get_session, indexes_ready, mark_indexes_ready, reset_indexes_ready
 
 if TYPE_CHECKING:
-    from aerospike_async import Key
+    from aerospike_sdk import Key
 
 VECTOR_TYPE = VectorType.AEROSPIKE
 DEFAULT_TOP_K = 4
@@ -44,6 +47,7 @@ DELETE_CHUNK = 500
 INDEX_FIELDS = (flt.DATASET_BIN,)
 SCORE_BIN = "score"
 FLOAT32_MAX = 3.4028234663852886e38
+MAX_VECTOR_DIMENSIONS = 65_536
 INDEX_READY_STATE = "RW"
 INDEX_READY_TIMEOUT_SECONDS = 30.0
 INDEX_READY_POLL_SECONDS = 0.2
@@ -64,6 +68,8 @@ def _is_json(value: Any) -> bool:
 def _validate_vector(vector: Any) -> int:
     if not isinstance(vector, (list, tuple)) or not vector:
         raise ValueError("embedding must be a non-empty list of numbers")
+    if len(vector) > MAX_VECTOR_DIMENSIONS:
+        raise ValueError(f"embedding dimension {len(vector)} exceeds the maximum of {MAX_VECTOR_DIMENSIONS}")
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in vector):
         raise ValueError("embedding must contain only numbers")
     if not all(abs(x) <= FLOAT32_MAX for x in vector):
@@ -94,9 +100,11 @@ class AerospikeVector(BaseVector):
         """Bind a collection, a dataset identity, and validated settings without
         connecting to the server.
 
-        Preconditions: ``dataset_id`` is the owning dataset's unique id; it — not
-        ``collection_name`` — scopes every key, bin, and query, since collections
-        can be shared across datasets.
+        Preconditions: ``dataset_id`` is the owning dataset's unique id and
+        ``collection_name`` the bound collection; the pair — encoded by
+        ``_scope`` — scopes every key, bin, and query, since collections can
+        be shared across datasets and dataset ids can be reused across
+        collections.
         """
         super().__init__(collection_name)
         self._dataset_id = dataset_id
@@ -118,15 +126,24 @@ class AerospikeVector(BaseVector):
 
         return DataSet.of(self._config.namespace, self._config.set_)
 
+    @property
+    def _scope(self) -> str:
+        """Collision-free scope token binding ``collection_name`` and ``dataset_id``.
+
+        Length-prefixing both identifiers prevents ambiguity even when either
+        value contains colons.
+        """
+        return f"{len(self.collection_name)}:{self.collection_name}:{len(self._dataset_id)}:{self._dataset_id}"
+
     def _pk(self, doc_id: str) -> str:
-        return f"{self._dataset_id}:{doc_id}"
+        return f"{self._scope}:{doc_id}"
 
     def _strip(self, pk: str) -> str:
-        return pk[len(self._dataset_id) + 1 :]
+        return pk[len(self._scope) + 1 :]
 
     def _scoped_query(self, *exprs):
         self._ensure_indexes_once()
-        query = self.session.query(self._dataset).filter(flt.dataset_filter(self._dataset_id))
+        query = self.session.query(self._dataset).filter(flt.dataset_filter(self._scope))
         for expr in exprs:
             query = query.where(expr)
         if self._config.rps:
@@ -197,15 +214,11 @@ class AerospikeVector(BaseVector):
         on the server-reported state via ``_wait_index_ready``.
         """
         cfg = self._config
-        existing = {
-            idx.get("name")
-            for idx in self.session.list_indexes()
-            if idx.get("namespace") == cfg.namespace and idx.get("set") == cfg.set_
-        }
+        existing = {idx.get("name") for idx in self._namespace_index_entries() if idx.get("set") == cfg.set_}
         for field in (field for field in INDEX_FIELDS if f"{cfg.set_}_{field}_idx" not in existing):
             name = f"{cfg.set_}_{field}_idx"
             try:
-                self.session.index(dataset=self._dataset).on_bin(field).named(
+                self.session.index(self._dataset).on_bin(field).named(
                     name
                 ).string().create().wait_till_complete_blocking()
             except Exception as exc:
@@ -219,16 +232,29 @@ class AerospikeVector(BaseVector):
             self._check_index_type(name, field)
             self._wait_index_ready(name, field)
 
-    def _index_entries(self, name: str) -> list[dict]:
-        """All ``list_indexes`` entries for ``name`` in our namespace. Index
-        names are unique per namespace, so entries in other namespaces are
-        unrelated and must be ignored."""
+    def _namespace_index_entries(self) -> list[dict]:
+        """Return server-reported secondary indexes for this adapter's namespace.
+
+        Preconditions: the session exposes the SDK's info API and the server
+        accepts the ``sindex-list`` command. Postcondition: every returned entry
+        is scoped to ``self._config.namespace``; entries in other namespaces are
+        excluded before name-based deduplication can discard a same-named local
+        index. Failure behavior: SDK/server info errors propagate unchanged.
+        """
         cfg = self._config
         return [
-            idx
-            for idx in self.session.list_indexes()
-            if idx.get("namespace") == cfg.namespace and idx.get("name") == name
+            idx for idx in self.session.info().secondary_indexes(cfg.namespace) if idx.get("namespace") == cfg.namespace
         ]
+
+    def _index_entries(self, name: str) -> list[dict]:
+        """All namespace-scoped index entries named ``name``.
+
+        Preconditions: ``name`` is an Aerospike index name. Postcondition: the
+        result contains only entries in this adapter's namespace; index names in
+        other namespaces are unrelated and cannot shadow or conflict with these
+        entries.
+        """
+        return [idx for idx in self._namespace_index_entries() if idx.get("name") == name]
 
     def _index_exists(self, name: str, bin_name: str) -> bool:
         cfg = self._config
@@ -334,7 +360,7 @@ class AerospikeVector(BaseVector):
                 flt.CONTENT_BIN: doc.page_content,
                 flt.METADATA_BIN: metadata,
                 flt.VECTOR_BIN: list(embedding),
-                flt.DATASET_BIN: self._dataset_id,
+                flt.DATASET_BIN: self._scope,
             }
             if parent is not None:
                 bins[flt.DOCUMENT_BIN] = parent
@@ -346,47 +372,41 @@ class AerospikeVector(BaseVector):
         """Replace whole records in chunks of ``WRITE_CHUNK`` and return the written ids.
 
         Precondition: ``items`` was produced by ``_prepare`` (validated, unique ids).
-        Postcondition: every id is returned only after its chunk's batch write fully
-        succeeded; a failed chunk raises ``AerospikeError`` and earlier chunks stay written.
-
-        Known limitation: this method depends on non-public preview SDK internals, namely
-        ``session._behavior``, ``session.client.underlying_client.batch_write_blocking`` and
-        ``policy_mapper.to_batch_policy``. They match the SDK commit pinned in this
-        package's ``pyproject.toml`` but are not public API, so an SDK bump can break
-        writes at runtime without an import-time error. Migrate to the public SDK write
-        API once Aerospike publishes a stable vector release (vector 1.0) and re-verify
-        batch policy, ``send_key`` and replace semantics at that point.
+        Postcondition: every id is returned only after its chunk's chained batch write
+        fully succeeded; a failed chunk raises ``AerospikeError`` and earlier chunks
+        stay written. Each record uses the public ``replace`` verb, so omitted bins
+        from a prior version do not survive replacement.
         """
-        from aerospike_async import BatchWritePolicy, ExpOperation, RecordExistsAction  # noqa: F401
-        from aerospike_sdk import ResultCode, Vector
+        from aerospike_sdk import Vector
         from aerospike_sdk.exceptions import AerospikeError
-        from aerospike_sdk.policy.behavior_settings import Mode, OpKind, OpShape
-        from aerospike_sdk.policy.policy_mapper import to_batch_policy
 
         session = self.session
-        behavior = session._behavior
-        settings = behavior.get_settings(OpKind.WRITE_RETRYABLE, OpShape.BATCH, Mode.AP)
-        batch_policy = to_batch_policy(settings)
-        write_policy = BatchWritePolicy()
-        write_policy.send_key = True
-        write_policy.commit_level = settings.commit_level
-        write_policy.durable_delete = settings.durable_delete
-        write_policy.record_exists_action = RecordExistsAction.REPLACE  # whole-record replacement
         dataset = self._dataset
         written: list[str] = []
         for start in range(0, len(items), WRITE_CHUNK):
             chunk = items[start : start + WRITE_CHUNK]
-            keys = [dataset.id(self._pk(doc_id)) for doc_id, _ in chunk]
-            bins_list = [{**bins, flt.VECTOR_BIN: Vector(bins[flt.VECTOR_BIN])} for _, bins in chunk]
-            results = session.client.underlying_client.batch_write_blocking(
-                keys, bins_list, batch_policy=batch_policy, write_policy=write_policy
-            )
-            failures = [r for r in results if r.result_code != ResultCode.OK]
+            chain = None
+            for doc_id, bins in chunk:
+                key = dataset.id(self._pk(doc_id))
+                payload = {**bins, flt.VECTOR_BIN: Vector(bins[flt.VECTOR_BIN])}
+                chain = session.replace(key) if chain is None else chain.replace(key)
+                chain.put(payload)
+            assert chain is not None
+            results = list(chain.execute())
+            failures = [row for row in results if not row.is_ok]
             if failures:
                 first = failures[0]
+                first_key = getattr(getattr(first, "key", None), "value", None)
+                if first.exception is not None:
+                    raise AerospikeError(
+                        f"batch write failed for {len(failures)}/{len(results)} keys "
+                        f"(first: {first_key} {first.exception})",
+                        result_code=first.exception.result_code,
+                        in_doubt=first.exception.in_doubt,
+                    ) from first.exception
                 raise AerospikeError(
                     f"batch write failed for {len(failures)}/{len(results)} keys "
-                    f"(first: {first.server_message or first.result_code})",
+                    f"(first: {first_key} {first.server_message or first.result_code})",
                     result_code=first.result_code,
                     in_doubt=first.in_doubt,
                 )
@@ -396,16 +416,16 @@ class AerospikeVector(BaseVector):
     def _dimension_key(self) -> Key:
         """Primary key for this dataset's dimension declaration.
 
-        The declaration lives outside the vector set so dataset-scoped vector
+        The declaration lives outside the vector set so scope-filtered vector
         queries never return it. The user key embeds the configured vector set
-        length and name before the dataset id, keeping the key unambiguous even
-        when either value contains a colon.
+        length and name before the scope token, keeping the key unambiguous even
+        when any of the values contains a colon.
         """
         from aerospike_sdk import DataSet
 
         vector_set = self._config.set_
         return DataSet.of(self._config.namespace, DIMENSION_METADATA_SET).id(
-            f"dimension:{len(vector_set)}:{vector_set}:{self._dataset_id}"
+            f"dimension:{len(vector_set)}:{vector_set}:{self._scope}"
         )
 
     def _read_declared_dimension(self) -> int | None:
@@ -651,14 +671,22 @@ class AerospikeVector(BaseVector):
         scored = self._scored_candidates(query_vector, exprs, top_k)
         return [self._to_document(bins, score) for score, bins in scored if score >= threshold]
 
-    def _projection(self, query_vector: list[float]):
-        from aerospike_async import ExpOperation, Operation
-        from aerospike_sdk import Exp, Vector
+    def _project_search(self, query, query_vector: list[float]):
+        """Apply the score projection and content/metadata reads to ``query``.
 
-        score = Exp.cosine_similarity(Vector(list(query_vector)), Exp.vector_bin(flt.VECTOR_BIN))
-        ops = [Operation.get_bin(b) for b in (flt.CONTENT_BIN, flt.METADATA_BIN)]
-        ops.append(ExpOperation.read(SCORE_BIN, score))
-        return ops
+        Preconditions: ``query_vector`` is validated and ``query`` is the scoped
+        candidate query. Postcondition: returned rows include ``score`` only when
+        the server can evaluate vector distance; unevaluable rows are omitted by
+        the staged default because ``ignore_eval_failure`` is not enabled.
+        """
+        from aerospike_sdk import Exp, Vector, VectorDistanceMetric
+
+        score = Exp.vector_distance(
+            VectorDistanceMetric.COSINE_SIMILARITY,
+            Vector(list(query_vector)),
+            Exp.vector_bin(flt.VECTOR_BIN),
+        )
+        return query.bin(SCORE_BIN).select_from(score).bin(flt.CONTENT_BIN).get().bin(flt.METADATA_BIN).get()
 
     def _scored_candidates(self, query_vector: list[float], exprs: list, top_k: int) -> list[tuple[float, dict]]:
         """Scored ``(score, bins)`` pairs via server-side pushdown or the
@@ -667,12 +695,12 @@ class AerospikeVector(BaseVector):
         Postcondition: the underlying record stream is closed before return,
         including when ranking raises.
         """
-        from aerospike_sdk import Order, OrderByType
+        from aerospike_sdk import BinDataType, Order
 
         def scan() -> list[tuple[float, dict]]:
-            query = self._scoped_query(*exprs).with_op_projection(*self._projection(query_vector))
+            query = self._project_search(self._scoped_query(*exprs), query_vector)
             if top_k <= PUSHDOWN_TOP_K_CAP:
-                ranked = query.order_by(SCORE_BIN, OrderByType.DOUBLE, Order.DESC).top_k(top_k)
+                ranked = query.order_by(SCORE_BIN, BinDataType.DOUBLE, Order.DESC).top_k(top_k)
                 with self._scoped_rows(ranked) as rows:
                     return [(s, b) for s, b in map(self._row_score, rows)]
             with self._scoped_rows(query) as rows:
